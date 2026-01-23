@@ -52,31 +52,52 @@ def processFolder(jenkinsUrl, folderUrl, folderName, stuckJobs, buildingJobs, st
     
     try {
         // Получаем список джоб в папке
-        def apiUrl = "${jenkinsUrl}${folderUrl}/api/json?tree=jobs[name,url,_class]"
+        // Пробуем сначала простой запрос без tree параметра
+        def apiUrl = "${jenkinsUrl}${folderUrl}/api/json"
         
         // Отладочный вывод
         echo "--- DEBUG: Requesting folder info for '${folderName}' ---"
         echo "URL: ${apiUrl}"
         
-        def folderInfo = sh(
-            script: """
-                curl -s --connect-timeout 5 --max-time 10 -u admin:admin123 '${apiUrl}' 2>&1 || echo "CURL_ERROR"
-            """,
-            returnStdout: true
-        ).trim()
+        def folderInfo = ""
+        def curlExitCode = 0
+        
+        try {
+            def curlResult = sh(
+                script: """
+                    curl -s --connect-timeout 5 --max-time 10 -u admin:admin123 '${apiUrl}' 2>&1; echo "EXIT_CODE:\$?"
+                """,
+                returnStdout: true
+            ).trim()
+            
+            // Разделяем вывод curl и код возврата
+            def lines = curlResult.split('\n')
+            def exitCodeLine = lines.find { it.startsWith("EXIT_CODE:") }
+            if (exitCodeLine) {
+                curlExitCode = exitCodeLine.replace("EXIT_CODE:", "").trim() as Integer
+                folderInfo = lines.findAll { !it.startsWith("EXIT_CODE:") }.join('\n').trim()
+            } else {
+                folderInfo = curlResult
+            }
+        } catch (Exception e) {
+            echo "⚠️  Warning: Exception during curl for folder '${folderName}': ${e.toString()}"
+            folderInfo = ""
+        }
         
         // Отладочный вывод ответа
         echo "--- DEBUG: Folder response for '${folderName}' ---"
+        echo "Curl exit code: ${curlExitCode}"
         echo "Response length: ${folderInfo.length()}"
-        if (folderInfo && folderInfo != "CURL_ERROR") {
+        if (folderInfo && curlExitCode == 0) {
             if (folderInfo.startsWith("{")) {
                 def jsonPreview = folderInfo.length() > 1000 ? folderInfo.substring(0, 1000) + "..." : folderInfo
                 echo jsonPreview
             } else {
-                echo "Response is not JSON: ${folderInfo}"
+                echo "Response is not JSON: ${folderInfo.take(200)}"
             }
         } else {
-            echo "Response is empty or curl failed!"
+            echo "Response is empty or curl failed (exit code: ${curlExitCode})"
+            echo "Response content: ${folderInfo.take(200)}"
         }
         echo "--- END DEBUG ---"
         
