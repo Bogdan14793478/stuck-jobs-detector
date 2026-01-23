@@ -3,14 +3,47 @@
 def parseJson(String json) {
     try {
         def result = new groovy.json.JsonSlurper().parseText(json)
-        // Преобразуем LazyMap в обычный Map для более безопасной работы
-        if (result instanceof groovy.json.internal.LazyMap) {
-            return new HashMap(result)
+        // Преобразуем LazyMap в обычный Map для сериализации в Jenkins
+        if (result instanceof Map) {
+            def map = [:]
+            result.each { key, value ->
+                if (value instanceof Map) {
+                    map[key] = convertToMap(value)
+                } else if (value instanceof List) {
+                    map[key] = value.collect { item ->
+                        item instanceof Map ? convertToMap(item) : item
+                    }
+                } else {
+                    map[key] = value
+                }
+            }
+            return map
         }
         return result
     } catch (Exception e) {
         throw new Exception("JSON parsing failed: ${e.message}")
     }
+}
+
+// Вспомогательная функция для рекурсивного преобразования LazyMap в Map
+@NonCPS
+def convertToMap(obj) {
+    if (obj instanceof Map) {
+        def map = [:]
+        obj.each { key, value ->
+            if (value instanceof Map) {
+                map[key] = convertToMap(value)
+            } else if (value instanceof List) {
+                map[key] = value.collect { item ->
+                    item instanceof Map ? convertToMap(item) : item
+                }
+            } else {
+                map[key] = value
+            }
+        }
+        return map
+    }
+    return obj
 }
 
 pipeline {
@@ -463,11 +496,10 @@ pipeline {
                                 echo "--- DEBUG: Exception in catch block for job '${jobName}' ---"
                                 echo "Exception type: ${e.getClass().getName()}"
                                 echo "Exception message: ${errorMsg}"
-                                echo "Stack trace: ${e.getStackTrace().take(5).join('\n')}"
                                 echo "--- END DEBUG ---"
                                 // Избегаем вывода LazyMap в сообщениях об ошибках
-                                if (errorMsg.contains("LazyMap")) {
-                                    echo "⚠️  Warning: Failed to get details for job '${jobName}' (JSON parsing error)"
+                                if (errorMsg.contains("LazyMap") || errorMsg.contains("NotSerializableException")) {
+                                    echo "⚠️  Warning: Failed to get details for job '${jobName}' (JSON parsing/serialization error)"
                                 } else {
                                     echo "⚠️  Warning: Failed to get details for job '${jobName}': ${errorMsg}"
                                 }
@@ -604,11 +636,10 @@ pipeline {
                             echo "--- DEBUG: Exception in catch block for queue ---"
                             echo "Exception type: ${e.getClass().getName()}"
                             echo "Exception message: ${errorMsg}"
-                            echo "Stack trace: ${e.getStackTrace().take(5).join('\n')}"
                             echo "--- END DEBUG ---"
                             // Избегаем вывода LazyMap в сообщениях об ошибках
-                            if (errorMsg.contains("LazyMap")) {
-                                echo "⚠️  Warning: Failed to get queue info (JSON parsing error)"
+                            if (errorMsg.contains("LazyMap") || errorMsg.contains("NotSerializableException")) {
+                                echo "⚠️  Warning: Failed to get queue info (JSON parsing/serialization error)"
                             } else {
                                 echo "⚠️  Warning: Failed to get queue info: ${errorMsg}"
                             }
