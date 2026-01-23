@@ -195,6 +195,7 @@ pipeline {
                     for (job in jobsList) {
                         def jobName = 'Unknown'
                         def jobUrlRaw = ''
+                        def jobClass = ''
                         
                         try {
                             // Безопасно извлекаем имя и URL джобы из LazyMap
@@ -210,6 +211,12 @@ pipeline {
                             } catch (Exception e) {
                                 jobUrlRaw = ''
                             }
+                            
+                            try {
+                                jobClass = job._class ?: ''
+                            } catch (Exception e) {
+                                jobClass = ''
+                            }
                         } catch (Exception e) {
                             def errorMsg = e.toString()
                             if (errorMsg.contains("LazyMap")) {
@@ -217,6 +224,12 @@ pipeline {
                             } else {
                                 echo "⚠️  Warning: Could not extract job name/url: ${errorMsg}"
                             }
+                            continue
+                        }
+                        
+                        // Пропускаем папки (folders) - они не имеют билдов
+                        if (jobClass.contains("Folder") || jobClass.contains("folder")) {
+                            echo "ℹ️  Skipping folder: ${jobName}"
                             continue
                         }
                         
@@ -239,21 +252,33 @@ pipeline {
                         // Получаем детальную информацию о джобе
                         try {
                             def apiUrl = "${jenkinsUrl}${jobUrl}/api/json?tree=lastBuild[number,timestamp,duration,building,result],builds[number,timestamp,duration,building,result]"
+                            
+                            // Отладочный вывод URL перед запросом
+                            echo "--- DEBUG: Requesting job details for '${jobName}' ---"
+                            echo "URL: ${apiUrl}"
+                            
                             def jobDetailInfo = sh(
                                 script: """
-                                    curl -s --connect-timeout 5 --max-time 10 -u admin:admin123 '${apiUrl}' 2>&1 || echo ""
+                                    curl -s --connect-timeout 5 --max-time 10 -u admin:admin123 '${apiUrl}' 2>&1 || echo "CURL_ERROR"
                                 """,
                                 returnStdout: true
                             ).trim()
                             
                             // Отладочный вывод JSON (всегда, даже если пустой)
-                            echo "--- DEBUG: JSON for job '${jobName}' (URL: ${apiUrl}) ---"
+                            echo "--- DEBUG: JSON response for job '${jobName}' ---"
                             echo "Response length: ${jobDetailInfo.length()}"
-                            if (jobDetailInfo) {
-                                def jsonPreview = jobDetailInfo.length() > 1000 ? jobDetailInfo.substring(0, 1000) + "..." : jobDetailInfo
-                                echo jsonPreview
+                            if (jobDetailInfo && jobDetailInfo != "CURL_ERROR") {
+                                if (jobDetailInfo.startsWith("{")) {
+                                    def jsonPreview = jobDetailInfo.length() > 1000 ? jobDetailInfo.substring(0, 1000) + "..." : jobDetailInfo
+                                    echo jsonPreview
+                                } else {
+                                    echo "Response is not JSON: ${jobDetailInfo}"
+                                }
                             } else {
-                                echo "Response is empty!"
+                                echo "Response is empty or curl failed!"
+                                // Пропускаем эту джобу, если ответ пустой
+                                echo "⚠️  Warning: Empty response for job '${jobName}', skipping..."
+                                continue
                             }
                             echo "--- END DEBUG ---"
                             
