@@ -175,15 +175,37 @@ def processJob(jenkinsUrl, jobUrl, jobName, stuckJobs, buildingJobs, stuckThresh
     try {
         def apiUrl = "${jenkinsUrl}${jobUrl}/api/json?tree=lastBuild[number,timestamp,duration,building,result],builds[number,timestamp,duration,building,result]"
         
-        def jobDetailInfo = sh(
-            script: """
-                curl -s --connect-timeout 5 --max-time 10 -u admin:admin123 '${apiUrl}' 2>&1 || echo "CURL_ERROR"
-            """,
-            returnStdout: true
-        ).trim()
+        def jobDetailInfo = ""
+        def curlExitCode = 0
         
-        if (!jobDetailInfo || jobDetailInfo == "CURL_ERROR" || !jobDetailInfo.startsWith("{")) {
-            echo "⚠️  Warning: Empty or invalid response for job '${jobName}', skipping..."
+        try {
+            def curlResult = sh(
+                script: """
+                    curl -s --connect-timeout 5 --max-time 10 -u admin:admin123 '${apiUrl}' 2>&1; echo "EXIT_CODE:\$?"
+                """,
+                returnStdout: true
+            ).trim()
+            
+            // Разделяем вывод curl и код возврата
+            def lines = curlResult.split('\n')
+            def exitCodeLine = lines.find { it.startsWith("EXIT_CODE:") }
+            if (exitCodeLine) {
+                curlExitCode = exitCodeLine.replace("EXIT_CODE:", "").trim() as Integer
+                jobDetailInfo = lines.findAll { !it.startsWith("EXIT_CODE:") }.join('\n').trim()
+            } else {
+                jobDetailInfo = curlResult
+            }
+        } catch (Exception e) {
+            echo "⚠️  Warning: Exception during curl for job '${jobName}': ${e.toString()}"
+            jobDetailInfo = ""
+        }
+        
+        if (!jobDetailInfo || curlExitCode != 0 || !jobDetailInfo.startsWith("{")) {
+            if (curlExitCode != 0) {
+                echo "⚠️  Warning: Curl failed for job '${jobName}' (exit code: ${curlExitCode}), skipping..."
+            } else {
+                echo "⚠️  Warning: Empty or invalid response for job '${jobName}', skipping..."
+            }
             return
         }
         
