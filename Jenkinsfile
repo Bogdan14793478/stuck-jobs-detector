@@ -115,20 +115,53 @@ pipeline {
                         error("❌ ERROR: Failed to get jobs information from Jenkins API")
                     }
                     
+                    def stuckJobs = []
+                    def buildingJobs = []
+                    def queuedJobs = []
+                    def jobsList = []
+                    
+                    // Парсим список джоб
+                    def jobs = null
                     try {
-                        def jobs = parseJson(jobsInfo)
-                        def jobsList = jobs.jobs ?: []
-                        def stuckJobs = []
-                        def buildingJobs = []
-                        def queuedJobs = []
+                        jobs = parseJson(jobsInfo)
+                    } catch (Exception e) {
+                        error("❌ ERROR: Failed to parse jobs JSON: ${e.message}")
+                    }
+                    
+                    if (jobs && jobs.jobs) {
+                        // Безопасно извлекаем список джоб
+                        try {
+                            if (jobs.jobs instanceof List) {
+                                jobsList = jobs.jobs
+                            } else {
+                                echo "⚠️  Warning: jobs.jobs is not a List"
+                                jobsList = []
+                            }
+                        } catch (Exception e) {
+                            echo "⚠️  Warning: Could not extract jobs list: ${e.message}"
+                            jobsList = []
+                        }
+                    } else {
+                        echo "⚠️  Warning: No jobs found in response"
+                        jobsList = []
+                    }
+                    
+                    echo "Checking ${jobsList.size()} job(s)..."
+                    echo ""
+                    
+                    // Проверяем каждую джобу
+                    for (job in jobsList) {
+                        def jobName = 'Unknown'
+                        def jobUrlRaw = ''
                         
-                        echo "Checking ${jobsList.size()} job(s)..."
-                        echo ""
-                        
-                        // Проверяем каждую джобу
-                        for (job in jobsList) {
-                            def jobName = job.name ?: 'Unknown'
-                            def jobUrlRaw = job.url ?: ''
+                        try {
+                            // Безопасно извлекаем имя и URL джобы
+                            jobName = job.name ?: 'Unknown'
+                            jobUrlRaw = job.url ?: ''
+                        } catch (Exception e) {
+                            echo "⚠️  Warning: Could not extract job name/url: ${e.message}"
+                            continue
+                        }
                             
                             // Нормализуем URL - убираем полный URL, если он есть
                             def jobUrl = jobUrlRaw
@@ -157,29 +190,48 @@ pipeline {
                                 ).trim()
                                 
                                 if (jobDetailInfo && jobDetailInfo.startsWith("{")) {
-                                    def jobDetail = parseJson(jobDetailInfo)
+                                    def jobDetail = null
+                                    try {
+                                        jobDetail = parseJson(jobDetailInfo)
+                                    } catch (Exception e) {
+                                        echo "⚠️  Warning: Failed to parse job detail JSON for '${jobName}': ${e.message}"
+                                        continue
+                                    }
+                                    
+                                    if (!jobDetail) {
+                                        continue
+                                    }
                                     
                                     // Безопасно извлекаем lastBuild
                                     def lastBuild = null
                                     try {
-                                        lastBuild = jobDetail.lastBuild
+                                        if (jobDetail.lastBuild != null) {
+                                            lastBuild = jobDetail.lastBuild
+                                        }
                                     } catch (Exception e) {
-                                        echo "⚠️  Warning: Could not access lastBuild for job '${jobName}'"
+                                        // lastBuild может отсутствовать, это нормально
                                     }
                                     
                                     // Проверяем последний билд
-                                    if (lastBuild && lastBuild != null) {
+                                    if (lastBuild != null) {
                                         def isBuilding = false
                                         def buildNumber = 0
                                         def buildTimestamp = 0
                                         
                                         try {
-                                            isBuilding = (lastBuild.building == true) ? true : false
-                                            buildNumber = lastBuild.number ?: 0
-                                            buildTimestamp = lastBuild.timestamp ?: 0
+                                            // Безопасно извлекаем значения
+                                            if (lastBuild.building != null) {
+                                                isBuilding = (lastBuild.building == true) ? true : false
+                                            }
+                                            if (lastBuild.number != null) {
+                                                buildNumber = lastBuild.number instanceof Number ? lastBuild.number : 0
+                                            }
+                                            if (lastBuild.timestamp != null) {
+                                                buildTimestamp = lastBuild.timestamp instanceof Number ? lastBuild.timestamp : 0
+                                            }
                                         } catch (Exception e) {
                                             echo "⚠️  Warning: Could not parse lastBuild fields for job '${jobName}': ${e.message}"
-                                            continue
+                                            // Продолжаем, не прерываем обработку
                                         }
                                         
                                         if (isBuilding && buildTimestamp > 0) {
@@ -217,9 +269,11 @@ pipeline {
                                     // Проверяем все активные билды
                                     def builds = []
                                     try {
-                                        builds = jobDetail.builds ?: []
+                                        if (jobDetail.builds != null && jobDetail.builds instanceof List) {
+                                            builds = jobDetail.builds
+                                        }
                                     } catch (Exception e) {
-                                        echo "⚠️  Warning: Could not access builds for job '${jobName}'"
+                                        // builds может отсутствовать, это нормально
                                     }
                                     
                                     for (build in builds) {
@@ -229,10 +283,18 @@ pipeline {
                                             def buildTimestampBuild = 0
                                             
                                             try {
-                                                isBuildingBuild = (build.building == true) ? true : false
-                                                buildNumberBuild = build.number ?: 0
-                                                buildTimestampBuild = build.timestamp ?: 0
+                                                // Безопасно извлекаем значения
+                                                if (build.building != null) {
+                                                    isBuildingBuild = (build.building == true) ? true : false
+                                                }
+                                                if (build.number != null) {
+                                                    buildNumberBuild = build.number instanceof Number ? build.number : 0
+                                                }
+                                                if (build.timestamp != null) {
+                                                    buildTimestampBuild = build.timestamp instanceof Number ? build.timestamp : 0
+                                                }
                                             } catch (Exception e) {
+                                                // Пропускаем этот билд
                                                 continue
                                             }
                                             
@@ -281,23 +343,44 @@ pipeline {
                         
                         // Проверяем очередь
                         echo "--- Checking Build Queue ---"
-                        def queueInfo = sh(
-                            script: """
-                                curl -s --connect-timeout 5 --max-time 10 -u admin:admin123 '${jenkinsUrl}/queue/api/json' 2>&1 || echo ""
-                            """,
-                            returnStdout: true
-                        ).trim()
-                        
-                        if (queueInfo && queueInfo.startsWith("{")) {
-                            try {
-                                def queue = parseJson(queueInfo)
-                                def items = queue.items ?: []
-                                
-                                for (item in items) {
-                                    def taskName = item.task?.name ?: 'Unknown'
-                                    def taskUrl = item.task?.url ?: ''
-                                    def why = item.why ?: 'No reason'
-                                    def inQueueSince = item.inQueueSince ?: 0
+                        try {
+                            def queueInfo = sh(
+                                script: """
+                                    curl -s --connect-timeout 5 --max-time 10 -u admin:admin123 '${jenkinsUrl}/queue/api/json' 2>&1 || echo ""
+                                """,
+                                returnStdout: true
+                            ).trim()
+                            
+                            if (queueInfo && queueInfo.startsWith("{")) {
+                                try {
+                                    def queue = parseJson(queueInfo)
+                                    def items = []
+                                    
+                                    try {
+                                        if (queue.items != null && queue.items instanceof List) {
+                                            items = queue.items
+                                        }
+                                    } catch (Exception e) {
+                                        // items может отсутствовать
+                                    }
+                                    
+                                    for (item in items) {
+                                        def taskName = 'Unknown'
+                                        def taskUrl = ''
+                                        def why = 'No reason'
+                                        def inQueueSince = 0
+                                        
+                                        try {
+                                            taskName = item.task?.name ?: 'Unknown'
+                                            taskUrl = item.task?.url ?: ''
+                                            why = item.why ?: 'No reason'
+                                            if (item.inQueueSince != null) {
+                                                inQueueSince = item.inQueueSince instanceof Number ? item.inQueueSince : 0
+                                            }
+                                        } catch (Exception e) {
+                                            echo "⚠️  Warning: Could not parse queue item: ${e.message}"
+                                            continue
+                                        }
                                     
                                     if (inQueueSince > 0) {
                                         def queueAge = currentTime - inQueueSince
@@ -331,11 +414,15 @@ pipeline {
                         echo "=== Summary ==="
                         echo "=========================================="
                         echo ""
-                        echo "Total jobs checked: ${jobsList.size()}"
-                        echo "Stuck jobs (building > ${stuckThresholdMinutes} min): ${stuckJobs.size()}"
-                        echo "Building jobs (normal): ${buildingJobs.size()}"
-                        echo "Stuck in queue: ${queuedJobs.size()}"
-                        echo ""
+                        try {
+                            echo "Total jobs checked: ${jobsList.size()}"
+                            echo "Stuck jobs (building > ${stuckThresholdMinutes} min): ${stuckJobs.size()}"
+                            echo "Building jobs (normal): ${buildingJobs.size()}"
+                            echo "Stuck in queue: ${queuedJobs.size()}"
+                            echo ""
+                        } catch (Exception e) {
+                            echo "⚠️  Warning: Failed to display summary: ${e.message}"
+                        }
                         
                         if (stuckJobs.size() > 0) {
                             echo "🔴 STUCK JOBS LIST:"
@@ -390,10 +477,6 @@ pipeline {
                         if (queuedJobs.size() > 0) {
                             echo "⚠️  WARNING: Found ${queuedJobs.size()} job(s) stuck in queue!"
                         }
-                        
-                    } catch (Exception e) {
-                        error("❌ ERROR: Failed to process jobs information: ${e.message}")
-                    }
                 }
             }
         }
