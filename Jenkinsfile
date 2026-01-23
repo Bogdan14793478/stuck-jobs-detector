@@ -52,15 +52,36 @@ def processFolder(jenkinsUrl, folderUrl, folderName, stuckJobs, buildingJobs, st
     
     try {
         // Получаем список джоб в папке
+        def apiUrl = "${jenkinsUrl}${folderUrl}/api/json?tree=jobs[name,url,_class]"
+        
+        // Отладочный вывод
+        echo "--- DEBUG: Requesting folder info for '${folderName}' ---"
+        echo "URL: ${apiUrl}"
+        
         def folderInfo = sh(
             script: """
-                curl -s --connect-timeout 5 --max-time 10 -u admin:admin123 '${jenkinsUrl}${folderUrl}/api/json?tree=jobs[name,url,_class]' 2>&1 || echo ""
+                curl -s --connect-timeout 5 --max-time 10 -u admin:admin123 '${apiUrl}' 2>&1 || echo "CURL_ERROR"
             """,
             returnStdout: true
         ).trim()
         
-        if (!folderInfo || !folderInfo.startsWith("{")) {
-            echo "⚠️  Warning: Failed to get folder info for '${folderName}'"
+        // Отладочный вывод ответа
+        echo "--- DEBUG: Folder response for '${folderName}' ---"
+        echo "Response length: ${folderInfo.length()}"
+        if (folderInfo && folderInfo != "CURL_ERROR") {
+            if (folderInfo.startsWith("{")) {
+                def jsonPreview = folderInfo.length() > 1000 ? folderInfo.substring(0, 1000) + "..." : folderInfo
+                echo jsonPreview
+            } else {
+                echo "Response is not JSON: ${folderInfo}"
+            }
+        } else {
+            echo "Response is empty or curl failed!"
+        }
+        echo "--- END DEBUG ---"
+        
+        if (!folderInfo || folderInfo == "CURL_ERROR" || !folderInfo.startsWith("{")) {
+            echo "⚠️  Warning: Failed to get folder info for '${folderName}' (empty or invalid response)"
             return
         }
         
