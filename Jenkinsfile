@@ -162,25 +162,25 @@ pipeline {
                             echo "⚠️  Warning: Could not extract job name/url: ${e.message}"
                             continue
                         }
-                            
-                            // Нормализуем URL - убираем полный URL, если он есть
-                            def jobUrl = jobUrlRaw
-                            if (jobUrlRaw.startsWith("http://") || jobUrlRaw.startsWith("https://")) {
-                                // Извлекаем относительный путь из полного URL
-                                def urlParts = jobUrlRaw.replaceFirst(jenkinsUrl, "")
-                                jobUrl = urlParts ?: jobUrlRaw
-                            }
-                            // Убеждаемся, что URL начинается с /
-                            if (!jobUrl.startsWith("/")) {
-                                jobUrl = "/" + jobUrl
-                            }
-                            // Убираем завершающий / если есть
-                            if (jobUrl.endsWith("/")) {
-                                jobUrl = jobUrl.substring(0, jobUrl.length() - 1)
-                            }
-                            
-                            // Получаем детальную информацию о джобе
-                            try {
+                        
+                        // Нормализуем URL - убираем полный URL, если он есть
+                        def jobUrl = jobUrlRaw
+                        if (jobUrlRaw.startsWith("http://") || jobUrlRaw.startsWith("https://")) {
+                            // Извлекаем относительный путь из полного URL
+                            def urlParts = jobUrlRaw.replaceFirst(jenkinsUrl, "")
+                            jobUrl = urlParts ?: jobUrlRaw
+                        }
+                        // Убеждаемся, что URL начинается с /
+                        if (!jobUrl.startsWith("/")) {
+                            jobUrl = "/" + jobUrl
+                        }
+                        // Убираем завершающий / если есть
+                        if (jobUrl.endsWith("/")) {
+                            jobUrl = jobUrl.substring(0, jobUrl.length() - 1)
+                        }
+                        
+                        // Получаем детальную информацию о джобе
+                        try {
                                 def apiUrl = "${jenkinsUrl}${jobUrl}/api/json?tree=lastBuild[number,timestamp,duration,building,result],builds[number,timestamp,duration,building,result]"
                                 def jobDetailInfo = sh(
                                     script: """
@@ -381,33 +381,36 @@ pipeline {
                                             echo "⚠️  Warning: Could not parse queue item: ${e.message}"
                                             continue
                                         }
-                                    
-                                    if (inQueueSince > 0) {
-                                        def queueAge = currentTime - inQueueSince
                                         
-                                        if (queueAge > stuckThresholdMs) {
-                                            def queueMinutes = queueAge / (60.0 * 1000.0)
-                                            def queueHours = queueMinutes / 60.0
+                                        if (inQueueSince > 0) {
+                                            def queueAge = currentTime - inQueueSince
                                             
-                                            queuedJobs.add([
-                                                name: taskName,
-                                                url: taskUrl,
-                                                queueMinutes: queueMinutes,
-                                                queueHours: queueHours,
-                                                why: why
-                                            ])
-                                            
-                                            echo "🟡 STUCK IN QUEUE: ${taskName}"
-                                            echo "   In queue for: ${String.format("%.1f", queueMinutes as Float)} minutes (${String.format("%.2f", queueHours as Float)} hours)"
-                                            echo "   Reason: ${why}"
-                                            echo "   URL: ${taskUrl}"
-                                            echo ""
+                                            if (queueAge > stuckThresholdMs) {
+                                                def queueMinutes = queueAge / (60.0 * 1000.0)
+                                                def queueHours = queueMinutes / 60.0
+                                                
+                                                queuedJobs.add([
+                                                    name: taskName,
+                                                    url: taskUrl,
+                                                    queueMinutes: queueMinutes,
+                                                    queueHours: queueHours,
+                                                    why: why
+                                                ])
+                                                
+                                                echo "🟡 STUCK IN QUEUE: ${taskName}"
+                                                echo "   In queue for: ${String.format("%.1f", queueMinutes as Float)} minutes (${String.format("%.2f", queueHours as Float)} hours)"
+                                                echo "   Reason: ${why}"
+                                                echo "   URL: ${taskUrl}"
+                                                echo ""
+                                            }
                                         }
                                     }
+                                } catch (Exception e) {
+                                    echo "⚠️  Warning: Failed to parse queue info: ${e.message}"
                                 }
-                            } catch (Exception e) {
-                                echo "⚠️  Warning: Failed to parse queue info: ${e.message}"
                             }
+                        } catch (Exception e) {
+                            echo "⚠️  Warning: Failed to get queue info: ${e.message}"
                         }
                         
                         echo "=========================================="
