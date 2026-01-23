@@ -1,7 +1,16 @@
 // Функция для парсинга JSON (должна быть вне pipeline блока)
 @NonCPS
 def parseJson(String json) {
-    return new groovy.json.JsonSlurper().parseText(json)
+    try {
+        def result = new groovy.json.JsonSlurper().parseText(json)
+        // Преобразуем LazyMap в обычный Map для более безопасной работы
+        if (result instanceof groovy.json.internal.LazyMap) {
+            return new HashMap(result)
+        }
+        return result
+    } catch (Exception e) {
+        throw new Exception("JSON parsing failed: ${e.message}")
+    }
 }
 
 pipeline {
@@ -233,9 +242,9 @@ pipeline {
                                 // Проверяем, что это действительно объект, а не ошибка
                                 try {
                                     // Пробуем безопасно проверить доступ к объекту
-                                    def testAccess = jobDetail.toString()
-                                    if (testAccess == null || testAccess.isEmpty()) {
-                                        echo "⚠️  Warning: Invalid job detail object for '${jobName}'"
+                                    // Используем простую проверку без вызова toString(), который может вызвать ошибку
+                                    if (jobDetail == null) {
+                                        echo "⚠️  Warning: Invalid job detail object for '${jobName}' (null)"
                                         continue
                                     }
                                 } catch (Exception e) {
@@ -252,14 +261,12 @@ pipeline {
                                     // Безопасно извлекаем lastBuild из LazyMap
                                     def lastBuild = null
                                     try {
-                                        // Используем безопасный доступ с проверкой
-                                        if (jobDetail.hasProperty('lastBuild')) {
-                                            lastBuild = jobDetail.lastBuild
-                                        } else {
-                                            // lastBuild отсутствует, это нормально для джоб без билдов
-                                        }
+                                        // Используем прямой доступ с обработкой ошибок
+                                        lastBuild = jobDetail.lastBuild
+                                    } catch (MissingPropertyException e) {
+                                        // lastBuild отсутствует, это нормально для джоб без билдов
                                     } catch (Exception e) {
-                                        // lastBuild может отсутствовать, это нормально
+                                        // Другие ошибки доступа к lastBuild
                                         def errorMsg = e.toString()
                                         if (!errorMsg.contains("LazyMap") && !errorMsg.contains("MissingPropertyException")) {
                                             // Тихо игнорируем ошибки доступа к lastBuild
@@ -343,15 +350,15 @@ pipeline {
                                     // Проверяем все активные билды
                                     def builds = []
                                     try {
-                                        // Используем безопасный доступ с проверкой
-                                        if (jobDetail.hasProperty('builds')) {
-                                            def buildsValue = jobDetail.builds
-                                            if (buildsValue != null && buildsValue instanceof List) {
-                                                builds = buildsValue
-                                            }
+                                        // Используем прямой доступ с обработкой ошибок
+                                        def buildsValue = jobDetail.builds
+                                        if (buildsValue != null && buildsValue instanceof List) {
+                                            builds = buildsValue
                                         }
+                                    } catch (MissingPropertyException e) {
+                                        // builds отсутствует, это нормально
                                     } catch (Exception e) {
-                                        // builds может отсутствовать, это нормально
+                                        // Другие ошибки доступа к builds
                                         def errorMsg = e.toString()
                                         if (!errorMsg.contains("LazyMap") && !errorMsg.contains("MissingPropertyException")) {
                                             // Тихо игнорируем ошибки доступа к builds
