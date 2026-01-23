@@ -155,9 +155,9 @@ pipeline {
                         def jobUrlRaw = ''
                         
                         try {
-                            // Безопасно извлекаем имя и URL джобы
-                            jobName = job.name ?: 'Unknown'
-                            jobUrlRaw = job.url ?: ''
+                            // Безопасно извлекаем имя и URL джобы из LazyMap
+                            jobName = job.get('name') ?: job.name ?: 'Unknown'
+                            jobUrlRaw = job.get('url') ?: job.url ?: ''
                         } catch (Exception e) {
                             echo "⚠️  Warning: Could not extract job name/url: ${e.message}"
                             continue
@@ -202,12 +202,10 @@ pipeline {
                                         continue
                                     }
                                     
-                                    // Безопасно извлекаем lastBuild
+                                    // Безопасно извлекаем lastBuild из LazyMap
                                     def lastBuild = null
                                     try {
-                                        if (jobDetail.lastBuild != null) {
-                                            lastBuild = jobDetail.lastBuild
-                                        }
+                                        lastBuild = jobDetail.get('lastBuild') ?: jobDetail.lastBuild
                                     } catch (Exception e) {
                                         // lastBuild может отсутствовать, это нормально
                                     }
@@ -219,15 +217,20 @@ pipeline {
                                         def buildTimestamp = 0
                                         
                                         try {
-                                            // Безопасно извлекаем значения
-                                            if (lastBuild.building != null) {
-                                                isBuilding = (lastBuild.building == true) ? true : false
+                                            // Безопасно извлекаем значения из LazyMap
+                                            def buildingValue = lastBuild.get('building') ?: lastBuild.building
+                                            if (buildingValue != null) {
+                                                isBuilding = (buildingValue == true) ? true : false
                                             }
-                                            if (lastBuild.number != null) {
-                                                buildNumber = lastBuild.number instanceof Number ? lastBuild.number : 0
+                                            
+                                            def numberValue = lastBuild.get('number') ?: lastBuild.number
+                                            if (numberValue != null) {
+                                                buildNumber = numberValue instanceof Number ? numberValue : 0
                                             }
-                                            if (lastBuild.timestamp != null) {
-                                                buildTimestamp = lastBuild.timestamp instanceof Number ? lastBuild.timestamp : 0
+                                            
+                                            def timestampValue = lastBuild.get('timestamp') ?: lastBuild.timestamp
+                                            if (timestampValue != null) {
+                                                buildTimestamp = timestampValue instanceof Number ? timestampValue : 0
                                             }
                                         } catch (Exception e) {
                                             echo "⚠️  Warning: Could not parse lastBuild fields for job '${jobName}': ${e.message}"
@@ -269,8 +272,9 @@ pipeline {
                                     // Проверяем все активные билды
                                     def builds = []
                                     try {
-                                        if (jobDetail.builds != null && jobDetail.builds instanceof List) {
-                                            builds = jobDetail.builds
+                                        def buildsValue = jobDetail.get('builds') ?: jobDetail.builds
+                                        if (buildsValue != null && buildsValue instanceof List) {
+                                            builds = buildsValue
                                         }
                                     } catch (Exception e) {
                                         // builds может отсутствовать, это нормально
@@ -283,15 +287,20 @@ pipeline {
                                             def buildTimestampBuild = 0
                                             
                                             try {
-                                                // Безопасно извлекаем значения
-                                                if (build.building != null) {
-                                                    isBuildingBuild = (build.building == true) ? true : false
+                                                // Безопасно извлекаем значения из LazyMap
+                                                def buildingValue = build.get('building') ?: build.building
+                                                if (buildingValue != null) {
+                                                    isBuildingBuild = (buildingValue == true) ? true : false
                                                 }
-                                                if (build.number != null) {
-                                                    buildNumberBuild = build.number instanceof Number ? build.number : 0
+                                                
+                                                def numberValue = build.get('number') ?: build.number
+                                                if (numberValue != null) {
+                                                    buildNumberBuild = numberValue instanceof Number ? numberValue : 0
                                                 }
-                                                if (build.timestamp != null) {
-                                                    buildTimestampBuild = build.timestamp instanceof Number ? build.timestamp : 0
+                                                
+                                                def timestampValue = build.get('timestamp') ?: build.timestamp
+                                                if (timestampValue != null) {
+                                                    buildTimestampBuild = timestampValue instanceof Number ? timestampValue : 0
                                                 }
                                             } catch (Exception e) {
                                                 // Пропускаем этот билд
@@ -357,8 +366,9 @@ pipeline {
                                     def items = []
                                     
                                     try {
-                                        if (queue.items != null && queue.items instanceof List) {
-                                            items = queue.items
+                                        def itemsValue = queue.get('items') ?: queue.items
+                                        if (itemsValue != null && itemsValue instanceof List) {
+                                            items = itemsValue
                                         }
                                     } catch (Exception e) {
                                         // items может отсутствовать
@@ -371,11 +381,21 @@ pipeline {
                                         def inQueueSince = 0
                                         
                                         try {
-                                            taskName = item.task?.name ?: 'Unknown'
-                                            taskUrl = item.task?.url ?: ''
-                                            why = item.why ?: 'No reason'
-                                            if (item.inQueueSince != null) {
-                                                inQueueSince = item.inQueueSince instanceof Number ? item.inQueueSince : 0
+                                            // Безопасно извлекаем значения из LazyMap
+                                            def task = item.get('task') ?: item.task
+                                            if (task != null) {
+                                                taskName = task.get('name') ?: task.name ?: 'Unknown'
+                                                taskUrl = task.get('url') ?: task.url ?: ''
+                                            }
+                                            
+                                            def whyValue = item.get('why') ?: item.why
+                                            if (whyValue != null) {
+                                                why = whyValue
+                                            }
+                                            
+                                            def inQueueSinceValue = item.get('inQueueSince') ?: item.inQueueSince
+                                            if (inQueueSinceValue != null) {
+                                                inQueueSince = inQueueSinceValue instanceof Number ? inQueueSinceValue : 0
                                             }
                                         } catch (Exception e) {
                                             echo "⚠️  Warning: Could not parse queue item: ${e.message}"
