@@ -128,26 +128,59 @@ pipeline {
                         // Проверяем каждую джобу
                         for (job in jobsList) {
                             def jobName = job.name ?: 'Unknown'
-                            def jobUrl = job.url ?: ''
+                            def jobUrlRaw = job.url ?: ''
+                            
+                            // Нормализуем URL - убираем полный URL, если он есть
+                            def jobUrl = jobUrlRaw
+                            if (jobUrlRaw.startsWith("http://") || jobUrlRaw.startsWith("https://")) {
+                                // Извлекаем относительный путь из полного URL
+                                def urlParts = jobUrlRaw.replaceFirst(jenkinsUrl, "")
+                                jobUrl = urlParts ?: jobUrlRaw
+                            }
+                            // Убеждаемся, что URL начинается с /
+                            if (!jobUrl.startsWith("/")) {
+                                jobUrl = "/" + jobUrl
+                            }
+                            // Убираем завершающий / если есть
+                            if (jobUrl.endsWith("/")) {
+                                jobUrl = jobUrl.substring(0, jobUrl.length() - 1)
+                            }
                             
                             // Получаем детальную информацию о джобе
                             try {
+                                def apiUrl = "${jenkinsUrl}${jobUrl}/api/json?tree=lastBuild[number,timestamp,duration,building,result],builds[number,timestamp,duration,building,result]"
                                 def jobDetailInfo = sh(
                                     script: """
-                                        curl -s --connect-timeout 5 --max-time 10 -u admin:admin123 '${jenkinsUrl}${jobUrl}api/json?tree=lastBuild[number,timestamp,duration,building,result],builds[number,timestamp,duration,building,result]' 2>&1 || echo ""
+                                        curl -s --connect-timeout 5 --max-time 10 -u admin:admin123 '${apiUrl}' 2>&1 || echo ""
                                     """,
                                     returnStdout: true
                                 ).trim()
                                 
                                 if (jobDetailInfo && jobDetailInfo.startsWith("{")) {
                                     def jobDetail = parseJson(jobDetailInfo)
-                                    def lastBuild = jobDetail.lastBuild
+                                    
+                                    // Безопасно извлекаем lastBuild
+                                    def lastBuild = null
+                                    try {
+                                        lastBuild = jobDetail.lastBuild
+                                    } catch (Exception e) {
+                                        echo "⚠️  Warning: Could not access lastBuild for job '${jobName}'"
+                                    }
                                     
                                     // Проверяем последний билд
-                                    if (lastBuild) {
-                                        def isBuilding = (lastBuild.building == true) ? true : false
-                                        def buildNumber = lastBuild.number ?: 0
-                                        def buildTimestamp = lastBuild.timestamp ?: 0
+                                    if (lastBuild && lastBuild != null) {
+                                        def isBuilding = false
+                                        def buildNumber = 0
+                                        def buildTimestamp = 0
+                                        
+                                        try {
+                                            isBuilding = (lastBuild.building == true) ? true : false
+                                            buildNumber = lastBuild.number ?: 0
+                                            buildTimestamp = lastBuild.timestamp ?: 0
+                                        } catch (Exception e) {
+                                            echo "⚠️  Warning: Could not parse lastBuild fields for job '${jobName}': ${e.message}"
+                                            continue
+                                        }
                                         
                                         if (isBuilding && buildTimestamp > 0) {
                                             def buildAge = currentTime - buildTimestamp
@@ -168,7 +201,7 @@ pipeline {
                                                 echo "🔴 STUCK JOB FOUND: ${jobName}"
                                                 echo "   Build: #${buildNumber}"
                                                 echo "   Stuck for: ${String.format("%.1f", stuckMinutes as Float)} minutes (${String.format("%.2f", stuckHours as Float)} hours)"
-                                                echo "   URL: ${jobUrl}${buildNumber}/"
+                                                echo "   URL: ${jenkinsUrl}${jobUrl}/${buildNumber}/"
                                                 echo ""
                                             } else {
                                                 def ageMinutes = buildAge / (60.0 * 1000.0)
@@ -182,40 +215,62 @@ pipeline {
                                     }
                                     
                                     // Проверяем все активные билды
-                                    def builds = jobDetail.builds ?: []
+                                    def builds = []
+                                    try {
+                                        builds = jobDetail.builds ?: []
+                                    } catch (Exception e) {
+                                        echo "⚠️  Warning: Could not access builds for job '${jobName}'"
+                                    }
+                                    
                                     for (build in builds) {
-                                        def isBuilding = (build.building == true) ? true : false
-                                        if (isBuilding) {
-                                            def buildNumber = build.number ?: 0
-                                            def buildTimestamp = build.timestamp ?: 0
+                                        try {
+                                            def isBuildingBuild = false
+                                            def buildNumberBuild = 0
+                                            def buildTimestampBuild = 0
                                             
-                                            if (buildTimestamp > 0) {
-                                                def buildAge = currentTime - buildTimestamp
+                                            try {
+                                                isBuildingBuild = (build.building == true) ? true : false
+                                                buildNumberBuild = build.number ?: 0
+                                                buildTimestampBuild = build.timestamp ?: 0
+                                            } catch (Exception e) {
+                                                continue
+                                            }
+                                            
+                                            if (isBuildingBuild && buildTimestampBuild > 0) {
+                                                def buildAge = currentTime - buildTimestampBuild
                                                 
                                                 if (buildAge > stuckThresholdMs) {
                                                     def stuckMinutes = buildAge / (60.0 * 1000.0)
                                                     def stuckHours = stuckMinutes / 60.0
                                                     
                                                     // Проверяем, не добавили ли мы уже эту джобу
-                                                    def alreadyAdded = stuckJobs.find { it.name == jobName && it.buildNumber == buildNumber }
+                                                    def alreadyAdded = false
+                                                    try {
+                                                        alreadyAdded = stuckJobs.find { it.name == jobName && it.buildNumber == buildNumberBuild } != null
+                                                    } catch (Exception e) {
+                                                        // Игнорируем ошибки поиска
+                                                    }
+                                                    
                                                     if (!alreadyAdded) {
                                                         stuckJobs.add([
                                                             name: jobName,
                                                             url: jobUrl,
-                                                            buildNumber: buildNumber,
+                                                            buildNumber: buildNumberBuild,
                                                             stuckMinutes: stuckMinutes,
                                                             stuckHours: stuckHours,
-                                                            buildTimestamp: buildTimestamp
+                                                            buildTimestamp: buildTimestampBuild
                                                         ])
                                                         
                                                         echo "🔴 STUCK JOB FOUND: ${jobName}"
-                                                        echo "   Build: #${buildNumber}"
+                                                        echo "   Build: #${buildNumberBuild}"
                                                         echo "   Stuck for: ${String.format("%.1f", stuckMinutes as Float)} minutes (${String.format("%.2f", stuckHours as Float)} hours)"
-                                                        echo "   URL: ${jobUrl}${buildNumber}/"
+                                                        echo "   URL: ${jenkinsUrl}${jobUrl}/${buildNumberBuild}/"
                                                         echo ""
                                                     }
                                                 }
                                             }
+                                        } catch (Exception e) {
+                                            echo "⚠️  Warning: Error processing build for job '${jobName}': ${e.message}"
                                         }
                                     }
                                 }
@@ -248,8 +303,8 @@ pipeline {
                                         def queueAge = currentTime - inQueueSince
                                         
                                         if (queueAge > stuckThresholdMs) {
-                                            def queueMinutes = queueAge / (60 * 1000)
-                                            def queueHours = queueMinutes / 60
+                                            def queueMinutes = queueAge / (60.0 * 1000.0)
+                                            def queueHours = queueMinutes / 60.0
                                             
                                             queuedJobs.add([
                                                 name: taskName,
