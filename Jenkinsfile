@@ -46,6 +46,302 @@ def convertToMap(obj) {
     return obj
 }
 
+// Функция для рекурсивной обработки джоб в папке
+def processFolder(jenkinsUrl, folderUrl, folderName, stuckJobs, buildingJobs, stuckThresholdMs, currentTime) {
+    echo "📁 Processing folder: ${folderName} (${folderUrl})"
+    
+    try {
+        // Получаем список джоб в папке
+        def folderInfo = sh(
+            script: """
+                curl -s --connect-timeout 5 --max-time 10 -u admin:admin123 '${jenkinsUrl}${folderUrl}/api/json?tree=jobs[name,url,_class]' 2>&1 || echo ""
+            """,
+            returnStdout: true
+        ).trim()
+        
+        if (!folderInfo || !folderInfo.startsWith("{")) {
+            echo "⚠️  Warning: Failed to get folder info for '${folderName}'"
+            return
+        }
+        
+        def folderData = null
+        try {
+            folderData = parseJson(folderInfo)
+        } catch (Exception e) {
+            echo "⚠️  Warning: Failed to parse folder JSON for '${folderName}': ${e.toString()}"
+            return
+        }
+        
+        def folderJobs = []
+        try {
+            if (folderData.jobs instanceof List) {
+                folderJobs = folderData.jobs
+            }
+        } catch (Exception e) {
+            echo "⚠️  Warning: Could not extract jobs from folder '${folderName}'"
+            return
+        }
+        
+        echo "   Found ${folderJobs.size()} item(s) in folder '${folderName}'"
+        
+        // Обрабатываем каждую джобу/папку в папке
+        for (item in folderJobs) {
+            def itemName = 'Unknown'
+            def itemUrl = ''
+            def itemClass = ''
+            
+            try {
+                itemName = item.name ?: 'Unknown'
+                itemUrl = item.url ?: ''
+                itemClass = item._class ?: ''
+            } catch (Exception e) {
+                continue
+            }
+            
+            // Нормализуем URL
+            def normalizedUrl = itemUrl
+            if (itemUrl.startsWith("http://") || itemUrl.startsWith("https://")) {
+                normalizedUrl = itemUrl.replaceFirst(jenkinsUrl, "")
+            }
+            if (!normalizedUrl.startsWith("/")) {
+                normalizedUrl = "/" + normalizedUrl
+            }
+            if (normalizedUrl.endsWith("/")) {
+                normalizedUrl = normalizedUrl.substring(0, normalizedUrl.length() - 1)
+            }
+            
+            // Если это папка - рекурсивно обрабатываем
+            if (itemClass.contains("Folder") || itemClass.contains("folder")) {
+                processFolder(jenkinsUrl, normalizedUrl, itemName, stuckJobs, buildingJobs, stuckThresholdMs, currentTime)
+            } else {
+                // Если это джоба - обрабатываем её
+                processJob(jenkinsUrl, normalizedUrl, itemName, stuckJobs, buildingJobs, stuckThresholdMs, currentTime)
+            }
+        }
+    } catch (Exception e) {
+        def errorMsg = e.toString()
+        if (errorMsg.contains("LazyMap") || errorMsg.contains("NotSerializableException")) {
+            echo "⚠️  Warning: Failed to process folder '${folderName}' (JSON parsing/serialization error)"
+        } else {
+            echo "⚠️  Warning: Failed to process folder '${folderName}': ${errorMsg}"
+        }
+    }
+}
+
+// Функция для обработки отдельной джобы
+def processJob(jenkinsUrl, jobUrl, jobName, stuckJobs, buildingJobs, stuckThresholdMs, currentTime) {
+    try {
+        def apiUrl = "${jenkinsUrl}${jobUrl}/api/json?tree=lastBuild[number,timestamp,duration,building,result],builds[number,timestamp,duration,building,result]"
+        
+        def jobDetailInfo = sh(
+            script: """
+                curl -s --connect-timeout 5 --max-time 10 -u admin:admin123 '${apiUrl}' 2>&1 || echo "CURL_ERROR"
+            """,
+            returnStdout: true
+        ).trim()
+        
+        if (!jobDetailInfo || jobDetailInfo == "CURL_ERROR" || !jobDetailInfo.startsWith("{")) {
+            echo "⚠️  Warning: Empty or invalid response for job '${jobName}', skipping..."
+            return
+        }
+        
+        def jobDetail = null
+        try {
+            jobDetail = parseJson(jobDetailInfo)
+        } catch (Exception e) {
+            def errorMsg = e.toString()
+            if (errorMsg.contains("LazyMap") || errorMsg.contains("groovy.json")) {
+                echo "⚠️  Warning: Failed to parse job detail JSON for '${jobName}' (parsing error)"
+            } else {
+                echo "⚠️  Warning: Failed to parse job detail JSON for '${jobName}': ${errorMsg}"
+            }
+            return
+        }
+        
+        if (!jobDetail) {
+            return
+        }
+        
+        // Безопасно извлекаем lastBuild
+        def lastBuild = null
+        try {
+            if (jobDetail.hasProperty('lastBuild')) {
+                lastBuild = jobDetail.lastBuild
+            }
+        } catch (Exception e) {
+            // lastBuild может отсутствовать
+        }
+        
+        // Проверяем последний билд
+        if (lastBuild != null) {
+            def isBuilding = false
+            def buildNumber = 0
+            def buildTimestamp = 0
+            
+            try {
+                try {
+                    def buildingValue = lastBuild.building
+                    if (buildingValue != null) {
+                        isBuilding = (buildingValue == true) ? true : false
+                    }
+                } catch (Exception e) {
+                    // Игнорируем ошибки доступа к building
+                }
+                
+                try {
+                    def numberValue = lastBuild.number
+                    if (numberValue != null) {
+                        buildNumber = numberValue instanceof Number ? numberValue : 0
+                    }
+                } catch (Exception e) {
+                    // Игнорируем ошибки доступа к number
+                }
+                
+                try {
+                    def timestampValue = lastBuild.timestamp
+                    if (timestampValue != null) {
+                        buildTimestamp = timestampValue instanceof Number ? timestampValue : 0
+                    }
+                } catch (Exception e) {
+                    // Игнорируем ошибки доступа к timestamp
+                }
+            } catch (Exception e) {
+                def errorMsg = e.toString()
+                if (!errorMsg.contains("LazyMap")) {
+                    // Тихо игнорируем ошибки
+                }
+            }
+            
+            if (isBuilding && buildTimestamp > 0) {
+                def buildAge = currentTime - buildTimestamp
+                
+                if (buildAge > stuckThresholdMs) {
+                    def stuckMinutes = buildAge / (60.0 * 1000.0)
+                    def stuckHours = stuckMinutes / 60.0
+                    
+                    stuckJobs.add([
+                        name: jobName,
+                        url: jobUrl,
+                        buildNumber: buildNumber,
+                        stuckMinutes: stuckMinutes,
+                        stuckHours: stuckHours,
+                        buildTimestamp: buildTimestamp
+                    ])
+                    
+                    echo "🔴 STUCK JOB FOUND: ${jobName}"
+                    echo "   Build: #${buildNumber}"
+                    echo "   Stuck for: ${String.format("%.1f", stuckMinutes as Float)} minutes (${String.format("%.2f", stuckHours as Float)} hours)"
+                    echo "   URL: ${jenkinsUrl}${jobUrl}/${buildNumber}/"
+                    echo ""
+                } else {
+                    def ageMinutes = buildAge / (60.0 * 1000.0)
+                    buildingJobs.add([
+                        name: jobName,
+                        buildNumber: buildNumber,
+                        ageMinutes: ageMinutes
+                    ])
+                }
+            }
+        }
+        
+        // Проверяем все активные билды
+        def builds = []
+        try {
+            if (jobDetail.hasProperty('builds')) {
+                def buildsValue = jobDetail.builds
+                if (buildsValue != null && buildsValue instanceof List) {
+                    builds = buildsValue
+                }
+            }
+        } catch (Exception e) {
+            // builds может отсутствовать
+        }
+        
+        for (build in builds) {
+            try {
+                def isBuildingBuild = false
+                def buildNumberBuild = 0
+                def buildTimestampBuild = 0
+                
+                try {
+                    try {
+                        def buildingValue = build.building
+                        if (buildingValue != null) {
+                            isBuildingBuild = (buildingValue == true) ? true : false
+                        }
+                    } catch (Exception e) {
+                        // Игнорируем ошибки доступа к building
+                    }
+                    
+                    try {
+                        def numberValue = build.number
+                        if (numberValue != null) {
+                            buildNumberBuild = numberValue instanceof Number ? numberValue : 0
+                        }
+                    } catch (Exception e) {
+                        // Игнорируем ошибки доступа к number
+                    }
+                    
+                    try {
+                        def timestampValue = build.timestamp
+                        if (timestampValue != null) {
+                            buildTimestampBuild = timestampValue instanceof Number ? timestampValue : 0
+                        }
+                    } catch (Exception e) {
+                        // Игнорируем ошибки доступа к timestamp
+                    }
+                } catch (Exception e) {
+                    // Пропускаем этот билд
+                    continue
+                }
+                
+                if (isBuildingBuild && buildTimestampBuild > 0) {
+                    def buildAge = currentTime - buildTimestampBuild
+                    
+                    if (buildAge > stuckThresholdMs) {
+                        def stuckMinutes = buildAge / (60.0 * 1000.0)
+                        def stuckHours = stuckMinutes / 60.0
+                        
+                        // Проверяем, не добавили ли мы уже эту джобу
+                        def alreadyAdded = false
+                        try {
+                            alreadyAdded = stuckJobs.find { it.name == jobName && it.buildNumber == buildNumberBuild } != null
+                        } catch (Exception e) {
+                            // Игнорируем ошибки поиска
+                        }
+                        
+                        if (!alreadyAdded) {
+                            stuckJobs.add([
+                                name: jobName,
+                                url: jobUrl,
+                                buildNumber: buildNumberBuild,
+                                stuckMinutes: stuckMinutes,
+                                stuckHours: stuckHours,
+                                buildTimestamp: buildTimestampBuild
+                            ])
+                            
+                            echo "🔴 STUCK JOB FOUND: ${jobName}"
+                            echo "   Build: #${buildNumberBuild}"
+                            echo "   Stuck for: ${String.format("%.1f", stuckMinutes as Float)} minutes (${String.format("%.2f", stuckHours as Float)} hours)"
+                            echo "   URL: ${jenkinsUrl}${jobUrl}/${buildNumberBuild}/"
+                            echo ""
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                // Игнорируем ошибки обработки билда
+            }
+        }
+    } catch (Exception e) {
+        def errorMsg = e.toString()
+        if (errorMsg.contains("LazyMap") || errorMsg.contains("NotSerializableException")) {
+            echo "⚠️  Warning: Failed to process job '${jobName}' (JSON parsing/serialization error)"
+        } else {
+            echo "⚠️  Warning: Failed to process job '${jobName}': ${errorMsg}"
+        }
+    }
+}
+
 pipeline {
     agent any
     
@@ -227,12 +523,6 @@ pipeline {
                             continue
                         }
                         
-                        // Пропускаем папки (folders) - они не имеют билдов
-                        if (jobClass.contains("Folder") || jobClass.contains("folder")) {
-                            echo "ℹ️  Skipping folder: ${jobName}"
-                            continue
-                        }
-                        
                         // Нормализуем URL - убираем полный URL, если он есть
                         def jobUrl = jobUrlRaw
                         if (jobUrlRaw.startsWith("http://") || jobUrlRaw.startsWith("https://")) {
@@ -249,289 +539,16 @@ pipeline {
                             jobUrl = jobUrl.substring(0, jobUrl.length() - 1)
                         }
                         
-                        // Получаем детальную информацию о джобе
-                        try {
-                            def apiUrl = "${jenkinsUrl}${jobUrl}/api/json?tree=lastBuild[number,timestamp,duration,building,result],builds[number,timestamp,duration,building,result]"
-                            
-                            // Отладочный вывод URL перед запросом
-                            echo "--- DEBUG: Requesting job details for '${jobName}' ---"
-                            echo "URL: ${apiUrl}"
-                            
-                            def jobDetailInfo = sh(
-                                script: """
-                                    curl -s --connect-timeout 5 --max-time 10 -u admin:admin123 '${apiUrl}' 2>&1 || echo "CURL_ERROR"
-                                """,
-                                returnStdout: true
-                            ).trim()
-                            
-                            // Отладочный вывод JSON (всегда, даже если пустой)
-                            echo "--- DEBUG: JSON response for job '${jobName}' ---"
-                            echo "Response length: ${jobDetailInfo.length()}"
-                            if (jobDetailInfo && jobDetailInfo != "CURL_ERROR") {
-                                if (jobDetailInfo.startsWith("{")) {
-                                    def jsonPreview = jobDetailInfo.length() > 1000 ? jobDetailInfo.substring(0, 1000) + "..." : jobDetailInfo
-                                    echo jsonPreview
-                                } else {
-                                    echo "Response is not JSON: ${jobDetailInfo}"
-                                }
-                            } else {
-                                echo "Response is empty or curl failed!"
-                                // Пропускаем эту джобу, если ответ пустой
-                                echo "⚠️  Warning: Empty response for job '${jobName}', skipping..."
-                                continue
-                            }
-                            echo "--- END DEBUG ---"
-                            
-                            if (jobDetailInfo && jobDetailInfo.startsWith("{")) {
-                                
-                                def jobDetail = null
-                                try {
-                                    // Парсим JSON с обработкой ошибок
-                                    jobDetail = parseJson(jobDetailInfo)
-                                    
-                                    // Проверяем, что парсинг прошел успешно
-                                    if (jobDetail == null) {
-                                        echo "⚠️  Warning: Parsed JSON is null for job '${jobName}'"
-                                        continue
-                                    }
-                                } catch (Exception e) {
-                                    def errorMsg = e.toString()
-                                    echo "--- DEBUG: Exception details ---"
-                                    echo "Exception type: ${e.getClass().getName()}"
-                                    echo "Exception message: ${errorMsg}"
-                                    echo "--- END DEBUG ---"
-                                    // Избегаем вывода LazyMap в сообщениях об ошибках
-                                    if (errorMsg.contains("LazyMap") || errorMsg.contains("groovy.json")) {
-                                        echo "⚠️  Warning: Failed to parse job detail JSON for '${jobName}' (parsing error)"
-                                    } else {
-                                        echo "⚠️  Warning: Failed to parse job detail JSON for '${jobName}': ${errorMsg}"
-                                    }
-                                    continue
-                                }
-                                
-                                if (!jobDetail) {
-                                    continue
-                                }
-                                
-                                // Проверяем, что это действительно объект, а не ошибка
-                                try {
-                                    // Пробуем безопасно проверить доступ к объекту
-                                    // Используем простую проверку без вызова toString(), который может вызвать ошибку
-                                    if (jobDetail == null) {
-                                        echo "⚠️  Warning: Invalid job detail object for '${jobName}' (null)"
-                                        continue
-                                    }
-                                } catch (Exception e) {
-                                    // Если не можем получить доступ к объекту, пропускаем эту джобу
-                                    def errorMsg = e.toString()
-                                    if (errorMsg.contains("LazyMap") || errorMsg.contains("groovy.json")) {
-                                        echo "⚠️  Warning: Cannot access job detail object for '${jobName}' (parsing error)"
-                                    } else {
-                                        echo "⚠️  Warning: Cannot access job detail object for '${jobName}'"
-                                    }
-                                    continue
-                                }
-                                    
-                                    // Безопасно извлекаем lastBuild из LazyMap
-                                    def lastBuild = null
-                                    try {
-                                        // Используем прямой доступ с обработкой ошибок
-                                        lastBuild = jobDetail.lastBuild
-                                    } catch (MissingPropertyException e) {
-                                        // lastBuild отсутствует, это нормально для джоб без билдов
-                                    } catch (Exception e) {
-                                        // Другие ошибки доступа к lastBuild
-                                        def errorMsg = e.toString()
-                                        if (!errorMsg.contains("LazyMap") && !errorMsg.contains("MissingPropertyException")) {
-                                            // Тихо игнорируем ошибки доступа к lastBuild
-                                        }
-                                    }
-                                    
-                                    // Проверяем последний билд
-                                    if (lastBuild != null) {
-                                        def isBuilding = false
-                                        def buildNumber = 0
-                                        def buildTimestamp = 0
-                                        
-                                        try {
-                                            // Безопасно извлекаем значения из LazyMap через прямой доступ
-                                            try {
-                                                def buildingValue = lastBuild.building
-                                                if (buildingValue != null) {
-                                                    isBuilding = (buildingValue == true) ? true : false
-                                                }
-                                            } catch (Exception e) {
-                                                // Игнорируем ошибки доступа к building
-                                            }
-                                            
-                                            try {
-                                                def numberValue = lastBuild.number
-                                                if (numberValue != null) {
-                                                    buildNumber = numberValue instanceof Number ? numberValue : 0
-                                                }
-                                            } catch (Exception e) {
-                                                // Игнорируем ошибки доступа к number
-                                            }
-                                            
-                                            try {
-                                                def timestampValue = lastBuild.timestamp
-                                                if (timestampValue != null) {
-                                                    buildTimestamp = timestampValue instanceof Number ? timestampValue : 0
-                                                }
-                                            } catch (Exception e) {
-                                                // Игнорируем ошибки доступа к timestamp
-                                            }
-                                        } catch (Exception e) {
-                                            def errorMsg = e.toString()
-                                            if (!errorMsg.contains("LazyMap")) {
-                                                echo "⚠️  Warning: Could not parse lastBuild fields for job '${jobName}': ${errorMsg}"
-                                            }
-                                            // Продолжаем, не прерываем обработку
-                                        }
-                                        
-                                        if (isBuilding && buildTimestamp > 0) {
-                                            def buildAge = currentTime - buildTimestamp
-                                            
-                                            if (buildAge > stuckThresholdMs) {
-                                                def stuckMinutes = buildAge / (60.0 * 1000.0)
-                                                def stuckHours = stuckMinutes / 60.0
-                                                
-                                                stuckJobs.add([
-                                                    name: jobName,
-                                                    url: jobUrl,
-                                                    buildNumber: buildNumber,
-                                                    stuckMinutes: stuckMinutes,
-                                                    stuckHours: stuckHours,
-                                                    buildTimestamp: buildTimestamp
-                                                ])
-                                                
-                                                echo "🔴 STUCK JOB FOUND: ${jobName}"
-                                                echo "   Build: #${buildNumber}"
-                                                echo "   Stuck for: ${String.format("%.1f", stuckMinutes as Float)} minutes (${String.format("%.2f", stuckHours as Float)} hours)"
-                                                echo "   URL: ${jenkinsUrl}${jobUrl}/${buildNumber}/"
-                                                echo ""
-                                            } else {
-                                                def ageMinutes = buildAge / (60.0 * 1000.0)
-                                                buildingJobs.add([
-                                                    name: jobName,
-                                                    buildNumber: buildNumber,
-                                                    ageMinutes: ageMinutes
-                                                ])
-                                            }
-                                        }
-                                    }
-                                    
-                                    // Проверяем все активные билды
-                                    def builds = []
-                                    try {
-                                        // Используем прямой доступ с обработкой ошибок
-                                        def buildsValue = jobDetail.builds
-                                        if (buildsValue != null && buildsValue instanceof List) {
-                                            builds = buildsValue
-                                        }
-                                    } catch (MissingPropertyException e) {
-                                        // builds отсутствует, это нормально
-                                    } catch (Exception e) {
-                                        // Другие ошибки доступа к builds
-                                        def errorMsg = e.toString()
-                                        if (!errorMsg.contains("LazyMap") && !errorMsg.contains("MissingPropertyException")) {
-                                            // Тихо игнорируем ошибки доступа к builds
-                                        }
-                                    }
-                                    
-                                    for (build in builds) {
-                                        try {
-                                            def isBuildingBuild = false
-                                            def buildNumberBuild = 0
-                                            def buildTimestampBuild = 0
-                                            
-                                            try {
-                                                // Безопасно извлекаем значения из LazyMap через прямой доступ
-                                                try {
-                                                    def buildingValue = build.building
-                                                    if (buildingValue != null) {
-                                                        isBuildingBuild = (buildingValue == true) ? true : false
-                                                    }
-                                                } catch (Exception e) {
-                                                    // Игнорируем ошибки доступа к building
-                                                }
-                                                
-                                                try {
-                                                    def numberValue = build.number
-                                                    if (numberValue != null) {
-                                                        buildNumberBuild = numberValue instanceof Number ? numberValue : 0
-                                                    }
-                                                } catch (Exception e) {
-                                                    // Игнорируем ошибки доступа к number
-                                                }
-                                                
-                                                try {
-                                                    def timestampValue = build.timestamp
-                                                    if (timestampValue != null) {
-                                                        buildTimestampBuild = timestampValue instanceof Number ? timestampValue : 0
-                                                    }
-                                                } catch (Exception e) {
-                                                    // Игнорируем ошибки доступа к timestamp
-                                                }
-                                            } catch (Exception e) {
-                                                // Пропускаем этот билд
-                                                continue
-                                            }
-                                            
-                                            if (isBuildingBuild && buildTimestampBuild > 0) {
-                                                def buildAge = currentTime - buildTimestampBuild
-                                                
-                                                if (buildAge > stuckThresholdMs) {
-                                                    def stuckMinutes = buildAge / (60.0 * 1000.0)
-                                                    def stuckHours = stuckMinutes / 60.0
-                                                    
-                                                    // Проверяем, не добавили ли мы уже эту джобу
-                                                    def alreadyAdded = false
-                                                    try {
-                                                        alreadyAdded = stuckJobs.find { it.name == jobName && it.buildNumber == buildNumberBuild } != null
-                                                    } catch (Exception e) {
-                                                        // Игнорируем ошибки поиска
-                                                    }
-                                                    
-                                                    if (!alreadyAdded) {
-                                                        stuckJobs.add([
-                                                            name: jobName,
-                                                            url: jobUrl,
-                                                            buildNumber: buildNumberBuild,
-                                                            stuckMinutes: stuckMinutes,
-                                                            stuckHours: stuckHours,
-                                                            buildTimestamp: buildTimestampBuild
-                                                        ])
-                                                        
-                                                        echo "🔴 STUCK JOB FOUND: ${jobName}"
-                                                        echo "   Build: #${buildNumberBuild}"
-                                                        echo "   Stuck for: ${String.format("%.1f", stuckMinutes as Float)} minutes (${String.format("%.2f", stuckHours as Float)} hours)"
-                                                        echo "   URL: ${jenkinsUrl}${jobUrl}/${buildNumberBuild}/"
-                                                        echo ""
-                                                    }
-                                                }
-                                            }
-                                        } catch (Exception e) {
-                                            echo "⚠️  Warning: Error processing build for job '${jobName}': ${e.message}"
-                                        }
-                                    }
-                                }
-                            } catch (Exception e) {
-                                def errorMsg = e.toString()
-                                echo "--- DEBUG: Exception in catch block for job '${jobName}' ---"
-                                echo "Exception type: ${e.getClass().getName()}"
-                                echo "Exception message: ${errorMsg}"
-                                echo "--- END DEBUG ---"
-                                // Избегаем вывода LazyMap в сообщениях об ошибках
-                                if (errorMsg.contains("LazyMap") || errorMsg.contains("NotSerializableException")) {
-                                    echo "⚠️  Warning: Failed to get details for job '${jobName}' (JSON parsing/serialization error)"
-                                } else {
-                                    echo "⚠️  Warning: Failed to get details for job '${jobName}': ${errorMsg}"
-                                }
-                            }
+                        // Если это папка - рекурсивно обрабатываем
+                        if (jobClass.contains("Folder") || jobClass.contains("folder")) {
+                            processFolder(jenkinsUrl, jobUrl, jobName, stuckJobs, buildingJobs, stuckThresholdMs, currentTime)
+                        } else {
+                            // Если это джоба - обрабатываем её
+                            processJob(jenkinsUrl, jobUrl, jobName, stuckJobs, buildingJobs, stuckThresholdMs, currentTime)
                         }
-                        
-                        // Проверяем очередь
+                    }
+                    
+                    // Проверяем очередь
                         echo "--- Checking Build Queue ---"
                         try {
                             def queueInfo = sh(
