@@ -214,6 +214,12 @@ pipeline {
                             ).trim()
                             
                             if (jobDetailInfo && jobDetailInfo.startsWith("{")) {
+                                // Отладочный вывод JSON
+                                echo "--- DEBUG: JSON for job '${jobName}' ---"
+                                def jsonPreview = jobDetailInfo.length() > 500 ? jobDetailInfo.substring(0, 500) + "..." : jobDetailInfo
+                                echo jsonPreview
+                                echo "--- END DEBUG ---"
+                                
                                 def jobDetail = null
                                 try {
                                     // Парсим JSON с обработкой ошибок
@@ -226,6 +232,10 @@ pipeline {
                                     }
                                 } catch (Exception e) {
                                     def errorMsg = e.toString()
+                                    echo "--- DEBUG: Exception details ---"
+                                    echo "Exception type: ${e.getClass().getName()}"
+                                    echo "Exception message: ${errorMsg}"
+                                    echo "--- END DEBUG ---"
                                     // Избегаем вывода LazyMap в сообщениях об ошибках
                                     if (errorMsg.contains("LazyMap") || errorMsg.contains("groovy.json")) {
                                         echo "⚠️  Warning: Failed to parse job detail JSON for '${jobName}' (parsing error)"
@@ -464,6 +474,12 @@ pipeline {
                             ).trim()
                             
                             if (queueInfo && queueInfo.startsWith("{")) {
+                                // Отладочный вывод JSON
+                                echo "--- DEBUG: Queue JSON ---"
+                                def queueJsonPreview = queueInfo.length() > 500 ? queueInfo.substring(0, 500) + "..." : queueInfo
+                                echo queueJsonPreview
+                                echo "--- END DEBUG ---"
+                                
                                 try {
                                     def queue = parseJson(queueInfo)
                                     def items = []
@@ -473,8 +489,18 @@ pipeline {
                                         if (itemsValue != null && itemsValue instanceof List) {
                                             items = itemsValue
                                         }
+                                    } catch (MissingPropertyException e) {
+                                        // items отсутствует, это нормально (пустая очередь)
                                     } catch (Exception e) {
-                                        // items может отсутствовать
+                                        // Другие ошибки доступа к items
+                                        def errorMsg = e.toString()
+                                        echo "--- DEBUG: Exception accessing queue.items ---"
+                                        echo "Exception type: ${e.getClass().getName()}"
+                                        echo "Exception message: ${errorMsg}"
+                                        echo "--- END DEBUG ---"
+                                        if (!errorMsg.contains("LazyMap") && !errorMsg.contains("MissingPropertyException")) {
+                                            // Тихо игнорируем ошибки доступа к items
+                                        }
                                     }
                                         
                                         for (item in items) {
