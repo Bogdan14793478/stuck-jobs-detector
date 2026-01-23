@@ -8,9 +8,9 @@ pipeline {
     agent any
     
     parameters {
-        integer(
+        string(
             name: 'STUCK_THRESHOLD_MINUTES',
-            defaultValue: 30,
+            defaultValue: '10',
             description: 'Час в хвилинах, після якого джоба вважається завислою'
         )
         booleanParam(
@@ -38,7 +38,15 @@ pipeline {
                     
                     // Получаем информацию о Jenkins через REST API
                     def jenkinsUrl = null
-                    def stuckThresholdMs = params.STUCK_THRESHOLD_MINUTES * 60 * 1000 // Конвертируем в миллисекунды
+                    // Преобразуем строковый параметр в число (безопасный способ для sandbox)
+                    def stuckThresholdMinutes = 30 // default
+                    try {
+                        stuckThresholdMinutes = params.STUCK_THRESHOLD_MINUTES as Integer
+                    } catch (Exception e) {
+                        echo "⚠️  Warning: Invalid threshold value, using default: 30 minutes"
+                        stuckThresholdMinutes = 30
+                    }
+                    def stuckThresholdMs = stuckThresholdMinutes * 60 * 1000 // Конвертируем в миллисекунды
                     def currentTime = System.currentTimeMillis()
                     
                     // Пробуем определить URL Jenkins
@@ -252,7 +260,7 @@ pipeline {
                         echo "=========================================="
                         echo ""
                         echo "Total jobs checked: ${jobsList.size()}"
-                        echo "Stuck jobs (building > ${params.STUCK_THRESHOLD_MINUTES} min): ${stuckJobs.size()}"
+                        echo "Stuck jobs (building > ${stuckThresholdMinutes} min): ${stuckJobs.size()}"
                         echo "Building jobs (normal): ${buildingJobs.size()}"
                         echo "Stuck in queue: ${queuedJobs.size()}"
                         echo ""
