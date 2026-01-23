@@ -207,28 +207,63 @@ pipeline {
                             if (jobDetailInfo && jobDetailInfo.startsWith("{")) {
                                 def jobDetail = null
                                 try {
+                                    // Парсим JSON с обработкой ошибок
                                     jobDetail = parseJson(jobDetailInfo)
+                                    
+                                    // Проверяем, что парсинг прошел успешно
+                                    if (jobDetail == null) {
+                                        echo "⚠️  Warning: Parsed JSON is null for job '${jobName}'"
+                                        continue
+                                    }
                                 } catch (Exception e) {
                                     def errorMsg = e.toString()
                                     // Избегаем вывода LazyMap в сообщениях об ошибках
-                                    if (errorMsg.contains("LazyMap")) {
-                                        echo "⚠️  Warning: Failed to parse job detail JSON for '${jobName}'"
+                                    if (errorMsg.contains("LazyMap") || errorMsg.contains("groovy.json")) {
+                                        echo "⚠️  Warning: Failed to parse job detail JSON for '${jobName}' (parsing error)"
                                     } else {
                                         echo "⚠️  Warning: Failed to parse job detail JSON for '${jobName}': ${errorMsg}"
                                     }
                                     continue
                                 }
-                                    
-                                    if (!jobDetail) {
+                                
+                                if (!jobDetail) {
+                                    continue
+                                }
+                                
+                                // Проверяем, что это действительно объект, а не ошибка
+                                try {
+                                    // Пробуем безопасно проверить доступ к объекту
+                                    def testAccess = jobDetail.toString()
+                                    if (testAccess == null || testAccess.isEmpty()) {
+                                        echo "⚠️  Warning: Invalid job detail object for '${jobName}'"
                                         continue
                                     }
+                                } catch (Exception e) {
+                                    // Если не можем получить доступ к объекту, пропускаем эту джобу
+                                    def errorMsg = e.toString()
+                                    if (errorMsg.contains("LazyMap") || errorMsg.contains("groovy.json")) {
+                                        echo "⚠️  Warning: Cannot access job detail object for '${jobName}' (parsing error)"
+                                    } else {
+                                        echo "⚠️  Warning: Cannot access job detail object for '${jobName}'"
+                                    }
+                                    continue
+                                }
                                     
                                     // Безопасно извлекаем lastBuild из LazyMap
                                     def lastBuild = null
                                     try {
-                                        lastBuild = jobDetail.lastBuild
+                                        // Используем безопасный доступ с проверкой
+                                        if (jobDetail.hasProperty('lastBuild')) {
+                                            lastBuild = jobDetail.lastBuild
+                                        } else {
+                                            // lastBuild отсутствует, это нормально для джоб без билдов
+                                        }
                                     } catch (Exception e) {
                                         // lastBuild может отсутствовать, это нормально
+                                        def errorMsg = e.toString()
+                                        if (!errorMsg.contains("LazyMap") && !errorMsg.contains("MissingPropertyException")) {
+                                            // Тихо игнорируем ошибки доступа к lastBuild
+                                        }
                                     }
                                     
                                     // Проверяем последний билд
@@ -308,12 +343,19 @@ pipeline {
                                     // Проверяем все активные билды
                                     def builds = []
                                     try {
-                                        def buildsValue = jobDetail.builds
-                                        if (buildsValue != null && buildsValue instanceof List) {
-                                            builds = buildsValue
+                                        // Используем безопасный доступ с проверкой
+                                        if (jobDetail.hasProperty('builds')) {
+                                            def buildsValue = jobDetail.builds
+                                            if (buildsValue != null && buildsValue instanceof List) {
+                                                builds = buildsValue
+                                            }
                                         }
                                     } catch (Exception e) {
                                         // builds может отсутствовать, это нормально
+                                        def errorMsg = e.toString()
+                                        if (!errorMsg.contains("LazyMap") && !errorMsg.contains("MissingPropertyException")) {
+                                            // Тихо игнорируем ошибки доступа к builds
+                                        }
                                     }
                                     
                                     for (build in builds) {
@@ -427,8 +469,8 @@ pipeline {
                                     } catch (Exception e) {
                                         // items может отсутствовать
                                     }
-                                    
-                                    for (item in items) {
+                                        
+                                        for (item in items) {
                                         def taskName = 'Unknown'
                                         def taskUrl = ''
                                         def why = 'No reason'
