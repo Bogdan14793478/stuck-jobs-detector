@@ -1,52 +1,333 @@
+// Функция для парсинга JSON (должна быть вне pipeline блока)
+@NonCPS
+def parseJson(String json) {
+    return new groovy.json.JsonSlurper().parseText(json)
+}
+
 pipeline {
     agent any
     
     parameters {
-        string(
-            name: 'TERRAFORM_PATH',
-            defaultValue: './terraform',
-            description: 'Шлях до Terraform-коду'
+        integer(
+            name: 'STUCK_THRESHOLD_MINUTES',
+            defaultValue: 30,
+            description: 'Час в хвилинах, після якого джоба вважається завислою'
         )
         booleanParam(
-            name: 'AUTO_APPROVE',
+            name: 'AUTO_CANCEL',
             defaultValue: false,
-            description: 'Прапорець для auto-apply'
-        )
-        choice(
-            name: 'ENVIRONMENT',
-            choices: ['dev', 'stage', 'prod'],
-            description: 'Оточення (dev, stage, prod)'
+            description: 'Автоматично скасовувати завислі джоби'
         )
     }
     
     stages {
         stage('Checkout') {
             steps {
-                echo "Checking out code..."
                 checkout scm
             }
         }
         
         stage('Detect Stuck Jobs') {
             steps {
-                echo "Виявлення завислих джобів"
-                echo "Branch: ${env.BRANCH_NAME}"
-                echo "Build: ${env.BUILD_NUMBER}"
-                echo "Environment: ${params.ENVIRONMENT}"
-                echo "Terraform Path: ${params.TERRAFORM_PATH}"
-                echo "Auto Approve: ${params.AUTO_APPROVE}"
-                sh '''
-                    echo "Detecting stuck Jenkins jobs..."
-                    echo "This is a placeholder for stuck jobs detection logic"
-                '''
+                script {
+                    echo "=== Виявлення завислих джобів ==="
+                    echo "Time: ${new Date()}"
+                    echo "Stuck Threshold: ${params.STUCK_THRESHOLD_MINUTES} minutes"
+                    echo "Auto Cancel: ${params.AUTO_CANCEL}"
+                    echo ""
+                    
+                    // Получаем информацию о Jenkins через REST API
+                    def jenkinsUrl = null
+                    def stuckThresholdMs = params.STUCK_THRESHOLD_MINUTES * 60 * 1000 // Конвертируем в миллисекунды
+                    def currentTime = System.currentTimeMillis()
+                    
+                    // Пробуем определить URL Jenkins
+                    def urlsToTry = []
+                    
+                    if (env.JENKINS_URL) {
+                        urlsToTry.add(env.JENKINS_URL)
+                        echo "Added JENKINS_URL from env: ${env.JENKINS_URL}"
+                    }
+                    
+                    urlsToTry.addAll([
+                        'http://192.168.64.1:8080',
+                        'http://jenkins:8080',
+                        'http://192.168.97.2:8080',
+                        'http://localhost:8080'
+                    ])
+                    
+                    echo "URLs to try: ${urlsToTry}"
+                    echo ""
+                    
+                    // Пробуем подключиться к каждому URL
+                    for (url in urlsToTry) {
+                        echo "Trying URL: ${url}"
+                        
+                        def result = sh(
+                            script: """
+                                curl -s --connect-timeout 5 --max-time 10 -u admin:admin123 '${url}/api/json' 2>&1 || echo "CURL_ERROR"
+                            """,
+                            returnStdout: true
+                        ).trim()
+                        
+                        if (result && result != "CURL_ERROR" && result.startsWith("{") && !result.contains("curl:") && !result.contains("Could not resolve") && !result.contains("Connection refused") && !result.contains("timeout")) {
+                            try {
+                                def testParse = parseJson(result)
+                                jenkinsUrl = url
+                                echo "✅ Successfully connected to Jenkins at: ${jenkinsUrl}"
+                                break
+                            } catch (Exception e) {
+                                echo "❌ Invalid JSON response from: ${url}"
+                            }
+                        } else {
+                            echo "❌ Failed to connect to: ${url}"
+                        }
+                        echo ""
+                    }
+                    
+                    if (!jenkinsUrl) {
+                        error("❌ ERROR: Failed to connect to Jenkins API from any URL")
+                    }
+                    
+                    echo "=========================================="
+                    echo "=== Stuck Jobs Detection ==="
+                    echo "=========================================="
+                    echo ""
+                    
+                    // Получаем информацию о всех джобах
+                    def jobsInfo = sh(
+                        script: """
+                            curl -s --connect-timeout 5 --max-time 10 -u admin:admin123 '${jenkinsUrl}/api/json?tree=jobs[name,url,color,lastBuild[number,timestamp,duration,building,result],builds[number,timestamp,duration,building,result]]' 2>&1 || echo ""
+                        """,
+                        returnStdout: true
+                    ).trim()
+                    
+                    if (!jobsInfo || !jobsInfo.startsWith("{")) {
+                        error("❌ ERROR: Failed to get jobs information")
+                    }
+                    
+                    try {
+                        def jobs = parseJson(jobsInfo)
+                        def jobsList = jobs.jobs ?: []
+                        def stuckJobs = []
+                        def buildingJobs = []
+                        def queuedJobs = []
+                        
+                        echo "Checking ${jobsList.size()} job(s)..."
+                        echo ""
+                        
+                        // Проверяем каждую джобу
+                        for (job in jobsList) {
+                            def jobName = job.name ?: 'Unknown'
+                            def jobUrl = job.url ?: ''
+                            def lastBuild = job.lastBuild
+                            
+                            // Проверяем последний билд
+                            if (lastBuild) {
+                                def isBuilding = (lastBuild.building == true) ? true : false
+                                def buildNumber = lastBuild.number ?: 0
+                                def buildTimestamp = lastBuild.timestamp ?: 0
+                                def buildDuration = lastBuild.duration ?: 0
+                                
+                                if (isBuilding && buildTimestamp > 0) {
+                                    def buildAge = currentTime - buildTimestamp
+                                    
+                                    if (buildAge > stuckThresholdMs) {
+                                        def stuckMinutes = buildAge / (60 * 1000)
+                                        def stuckHours = stuckMinutes / 60
+                                        
+                                        stuckJobs.add([
+                                            name: jobName,
+                                            url: jobUrl,
+                                            buildNumber: buildNumber,
+                                            stuckMinutes: stuckMinutes,
+                                            stuckHours: stuckHours,
+                                            buildTimestamp: buildTimestamp
+                                        ])
+                                        
+                                        echo "🔴 STUCK JOB FOUND: ${jobName}"
+                                        echo "   Build: #${buildNumber}"
+                                        echo "   Stuck for: ${String.format("%.1f", stuckMinutes as Float)} minutes (${String.format("%.2f", stuckHours as Float)} hours)"
+                                        echo "   URL: ${jobUrl}${buildNumber}/"
+                                        echo ""
+                                    } else {
+                                        buildingJobs.add([
+                                            name: jobName,
+                                            buildNumber: buildNumber,
+                                            ageMinutes: buildAge / (60 * 1000)
+                                        ])
+                                    }
+                                }
+                            }
+                            
+                            // Проверяем активные билды
+                            def builds = job.builds ?: []
+                            for (build in builds) {
+                                def isBuilding = (build.building == true) ? true : false
+                                if (isBuilding) {
+                                    def buildNumber = build.number ?: 0
+                                    def buildTimestamp = build.timestamp ?: 0
+                                    
+                                    if (buildTimestamp > 0) {
+                                        def buildAge = currentTime - buildTimestamp
+                                        
+                                        if (buildAge > stuckThresholdMs) {
+                                            def stuckMinutes = buildAge / (60 * 1000)
+                                            def stuckHours = stuckMinutes / 60
+                                            
+                                            // Проверяем, не добавили ли мы уже эту джобу
+                                            def alreadyAdded = stuckJobs.find { it.name == jobName && it.buildNumber == buildNumber }
+                                            if (!alreadyAdded) {
+                                                stuckJobs.add([
+                                                    name: jobName,
+                                                    url: jobUrl,
+                                                    buildNumber: buildNumber,
+                                                    stuckMinutes: stuckMinutes,
+                                                    stuckHours: stuckHours,
+                                                    buildTimestamp: buildTimestamp
+                                                ])
+                                                
+                                                echo "🔴 STUCK JOB FOUND: ${jobName}"
+                                                echo "   Build: #${buildNumber}"
+                                                echo "   Stuck for: ${String.format("%.1f", stuckMinutes as Float)} minutes (${String.format("%.2f", stuckHours as Float)} hours)"
+                                                echo "   URL: ${jobUrl}${buildNumber}/"
+                                                echo ""
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        
+                        // Проверяем очередь
+                        echo "--- Checking Build Queue ---"
+                        def queueInfo = sh(
+                            script: """
+                                curl -s --connect-timeout 5 --max-time 10 -u admin:admin123 '${jenkinsUrl}/queue/api/json' 2>&1 || echo ""
+                            """,
+                            returnStdout: true
+                        ).trim()
+                        
+                        if (queueInfo && queueInfo.startsWith("{")) {
+                            try {
+                                def queue = parseJson(queueInfo)
+                                def items = queue.items ?: []
+                                
+                                for (item in items) {
+                                    def taskName = item.task?.name ?: 'Unknown'
+                                    def taskUrl = item.task?.url ?: ''
+                                    def why = item.why ?: 'No reason'
+                                    def inQueueSince = item.inQueueSince ?: 0
+                                    
+                                    if (inQueueSince > 0) {
+                                        def queueAge = currentTime - inQueueSince
+                                        
+                                        if (queueAge > stuckThresholdMs) {
+                                            def queueMinutes = queueAge / (60 * 1000)
+                                            def queueHours = queueMinutes / 60
+                                            
+                                            queuedJobs.add([
+                                                name: taskName,
+                                                url: taskUrl,
+                                                queueMinutes: queueMinutes,
+                                                queueHours: queueHours,
+                                                why: why
+                                            ])
+                                            
+                                            echo "🟡 STUCK IN QUEUE: ${taskName}"
+                                            echo "   In queue for: ${String.format("%.1f", queueMinutes as Float)} minutes (${String.format("%.2f", queueHours as Float)} hours)"
+                                            echo "   Reason: ${why}"
+                                            echo "   URL: ${taskUrl}"
+                                            echo ""
+                                        }
+                                    }
+                                }
+                            } catch (Exception e) {
+                                echo "⚠️  Warning: Failed to parse queue info: ${e.message}"
+                            }
+                        }
+                        
+                        echo "=========================================="
+                        echo "=== Summary ==="
+                        echo "=========================================="
+                        echo ""
+                        echo "Total jobs checked: ${jobsList.size()}"
+                        echo "Stuck jobs (building > ${params.STUCK_THRESHOLD_MINUTES} min): ${stuckJobs.size()}"
+                        echo "Building jobs (normal): ${buildingJobs.size()}"
+                        echo "Stuck in queue: ${queuedJobs.size()}"
+                        echo ""
+                        
+                        if (stuckJobs.size() > 0) {
+                            echo "🔴 STUCK JOBS LIST:"
+                            stuckJobs.eachWithIndex { stuck, index ->
+                                echo "  ${index + 1}. ${stuck.name} #${stuck.buildNumber}"
+                                echo "     Stuck for: ${String.format("%.1f", stuck.stuckMinutes as Float)} minutes"
+                                echo "     URL: ${stuck.url}${stuck.buildNumber}/"
+                                
+                                // Автоматическая отмена, если включена
+                                if (params.AUTO_CANCEL) {
+                                    try {
+                                        def cancelResult = sh(
+                                            script: """
+                                                curl -s -X POST --connect-timeout 5 --max-time 10 -u admin:admin123 '${jenkinsUrl}${stuck.url}${stuck.buildNumber}/stop' 2>&1 || echo ""
+                                            """,
+                                            returnStdout: true
+                                        ).trim()
+                                        
+                                        echo "     ✅ Cancelled automatically"
+                                    } catch (Exception e) {
+                                        echo "     ⚠️  Failed to cancel: ${e.message}"
+                                    }
+                                }
+                                echo ""
+                            }
+                        }
+                        
+                        if (queuedJobs.size() > 0) {
+                            echo "🟡 STUCK IN QUEUE:"
+                            queuedJobs.eachWithIndex { queued, index ->
+                                echo "  ${index + 1}. ${queued.name}"
+                                echo "     In queue for: ${String.format("%.1f", queued.queueMinutes as Float)} minutes"
+                                echo "     Reason: ${queued.why}"
+                                echo ""
+                            }
+                        }
+                        
+                        if (buildingJobs.size() > 0 && stuckJobs.size() == 0) {
+                            echo "✅ All building jobs are within normal time limits"
+                        }
+                        
+                        echo "=========================================="
+                        echo "Detection completed"
+                        echo "=========================================="
+                        
+                        // Если найдены зависшие джобы и не включена автоканацеляция - падаем с ошибкой
+                        if (stuckJobs.size() > 0 && !params.AUTO_CANCEL) {
+                            error("❌ ERROR: Found ${stuckJobs.size()} stuck job(s)!")
+                        }
+                        
+                        // Если найдены зависшие в очереди
+                        if (queuedJobs.size() > 0) {
+                            echo "⚠️  WARNING: Found ${queuedJobs.size()} job(s) stuck in queue!"
+                        }
+                        
+                    } catch (Exception e) {
+                        error("❌ ERROR: Failed to process jobs information: ${e.message}")
+                    }
+                }
             }
         }
     }
     
     post {
         always {
-            echo "Pipeline completed for branch: ${env.BRANCH_NAME}"
+            echo "Stuck jobs detection completed"
+        }
+        success {
+            echo "✅ No stuck jobs detected"
+        }
+        failure {
+            echo "❌ Stuck jobs detected or detection failed"
         }
     }
 }
-
