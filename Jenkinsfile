@@ -213,12 +213,18 @@ pipeline {
                                 returnStdout: true
                             ).trim()
                             
-                            if (jobDetailInfo && jobDetailInfo.startsWith("{")) {
-                                // Отладочный вывод JSON
-                                echo "--- DEBUG: JSON for job '${jobName}' ---"
-                                def jsonPreview = jobDetailInfo.length() > 500 ? jobDetailInfo.substring(0, 500) + "..." : jobDetailInfo
+                            // Отладочный вывод JSON (всегда, даже если пустой)
+                            echo "--- DEBUG: JSON for job '${jobName}' (URL: ${apiUrl}) ---"
+                            echo "Response length: ${jobDetailInfo.length()}"
+                            if (jobDetailInfo) {
+                                def jsonPreview = jobDetailInfo.length() > 1000 ? jobDetailInfo.substring(0, 1000) + "..." : jobDetailInfo
                                 echo jsonPreview
-                                echo "--- END DEBUG ---"
+                            } else {
+                                echo "Response is empty!"
+                            }
+                            echo "--- END DEBUG ---"
+                            
+                            if (jobDetailInfo && jobDetailInfo.startsWith("{")) {
                                 
                                 def jobDetail = null
                                 try {
@@ -454,6 +460,11 @@ pipeline {
                                 }
                             } catch (Exception e) {
                                 def errorMsg = e.toString()
+                                echo "--- DEBUG: Exception in catch block for job '${jobName}' ---"
+                                echo "Exception type: ${e.getClass().getName()}"
+                                echo "Exception message: ${errorMsg}"
+                                echo "Stack trace: ${e.getStackTrace().take(5).join('\n')}"
+                                echo "--- END DEBUG ---"
                                 // Избегаем вывода LazyMap в сообщениях об ошибках
                                 if (errorMsg.contains("LazyMap")) {
                                     echo "⚠️  Warning: Failed to get details for job '${jobName}' (JSON parsing error)"
@@ -473,12 +484,18 @@ pipeline {
                                 returnStdout: true
                             ).trim()
                             
-                            if (queueInfo && queueInfo.startsWith("{")) {
-                                // Отладочный вывод JSON
-                                echo "--- DEBUG: Queue JSON ---"
-                                def queueJsonPreview = queueInfo.length() > 500 ? queueInfo.substring(0, 500) + "..." : queueInfo
+                            // Отладочный вывод JSON (всегда, даже если пустой)
+                            echo "--- DEBUG: Queue JSON ---"
+                            echo "Response length: ${queueInfo.length()}"
+                            if (queueInfo) {
+                                def queueJsonPreview = queueInfo.length() > 1000 ? queueInfo.substring(0, 1000) + "..." : queueInfo
                                 echo queueJsonPreview
-                                echo "--- END DEBUG ---"
+                            } else {
+                                echo "Response is empty!"
+                            }
+                            echo "--- END DEBUG ---"
+                            
+                            if (queueInfo && queueInfo.startsWith("{")) {
                                 
                                 try {
                                     def queue = parseJson(queueInfo)
@@ -584,6 +601,11 @@ pipeline {
                             }
                         } catch (Exception e) {
                             def errorMsg = e.toString()
+                            echo "--- DEBUG: Exception in catch block for queue ---"
+                            echo "Exception type: ${e.getClass().getName()}"
+                            echo "Exception message: ${errorMsg}"
+                            echo "Stack trace: ${e.getStackTrace().take(5).join('\n')}"
+                            echo "--- END DEBUG ---"
                             // Избегаем вывода LazyMap в сообщениях об ошибках
                             if (errorMsg.contains("LazyMap")) {
                                 echo "⚠️  Warning: Failed to get queue info (JSON parsing error)"
